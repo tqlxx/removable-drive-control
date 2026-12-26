@@ -1,0 +1,76 @@
+# 移动存储控制器示例配置文件 (复制为 rdc.toml 并放在 exe 同目录)
+# 占位符说明：
+#   ${DRIVE}       -> 当前盘符（例如 E:）
+#   ${DRIVE_ROOT}  -> 当前盘符根目录（例如 E:\）
+#   ${BASE}        -> 本程序所在目录（例如 E:\tools\rdc）
+# 相对路径规则：
+#   \sdk\go        -> 始终相对于盘符根目录 (E:\sdk\go)
+#   ./fonts        -> 始终相对于程序所在目录
+#   sdk\go\bin     -> 根据 resolve_root ("drive" 或 "exe_dir") 解析
+
+[general]
+resolve_root = "drive"
+auto_apply_on_start = false
+cleanup_on_eject = true
+minimize_to_tray = true
+font_dirs = ["fonts"]
+scan_fonts_recursive = true
+
+[[path_entries]]
+path = 'sdk\go\bin'
+mode = "prepend"
+enabled = false
+note = "Go 编译器"
+
+[[path_entries]]
+path = 'sdk\rust\cargo\bin'
+mode = "prepend"
+enabled = false
+note = "Rust Cargo bin"
+
+[[path_entries]]
+path = 'sdk\node'
+mode = "prepend"
+enabled = false
+note = "Node.js"
+
+[[path_entries]]
+path = 'tools\bin'
+mode = "prepend"
+enabled = false
+note = "便携工具目录"
+
+[[env_vars]]
+key = "GOROOT"
+value = '${DRIVE}\sdk\go'
+is_path = true
+enabled = false
+note = "Go 安装目录"
+
+[[env_vars]]
+key = "GOPATH"
+value = '${DRIVE}\sdk\gopath'
+is_path = true
+enabled = false
+note = "Go 工作区"
+
+[[env_vars]]
+key = "CARGO_HOME"
+value = '${DRIVE}\sdk\rust\cargo'
+is_path = true
+enabled = false
+note = "Cargo 目录"
+
+[[env_vars]]
+key = "RUSTUP_HOME"
+value = '${DRIVE}\sdk\rust\rustup'
+is_path = true
+enabled = false
+note = "Rustup 目录"
+
+[[env_vars]]
+key = "GOPROXY"
+value = "https://goproxy.cn,direct"
+is_path = false
+enabled = false
+note = "非路径环境变量示例"

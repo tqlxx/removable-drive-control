@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build-and-test:
+    name: Build & Test (Windows x86_64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --locked --verbose
+
+      - name: Build release binary
+        run: cargo build --release --locked --verbose
+
+      - name: Smoke check (--check)
+        shell: pwsh
+        run: |
+          .\target\release\removable-drive-control.exe --check --config "$env:RUNNER_TEMP\ci_rdc.toml"
+
+      - name: Package build artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\removable-drive-control.exe dist\
+          Copy-Item rdc.toml.example dist\
+          Copy-Item README.md dist\
+          if (Test-Path LICENSE) { Copy-Item LICENSE dist\ }
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: removable-drive-control-windows-x86_64
+          path: dist/
+          retention-days: 14
