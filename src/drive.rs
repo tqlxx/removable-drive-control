@@ -286,6 +286,14 @@ pub fn list_drives() -> Vec<DriveInfo> {
     drives
 }
 
+/// Returns only removable/USB external non-system drives (excludes local fixed disks).
+pub fn list_external_drives() -> Vec<DriveInfo> {
+    list_drives()
+        .into_iter()
+        .filter(|d| d.is_external() && !d.is_system_drive)
+        .collect()
+}
+
 pub fn is_current_process_elevated() -> bool {
     unsafe {
         let mut token: HANDLE = null_mut();
@@ -373,6 +381,19 @@ mod tests {
         assert_eq!(extract_drive_letter(Path::new(r"\\server\share")), None);
         assert_eq!(normalize_drive_letter("g"), Some("G:".to_string()));
         assert_eq!(normalize_drive_letter("h:\\"), Some("H:".to_string()));
+    }
+
+    #[test]
+    fn test_list_external_drives_excludes_system_and_local_fixed() {
+        let external = list_external_drives();
+        for d in &external {
+            assert!(d.is_external(), "Drive {} should be external", d.letter);
+            assert!(
+                !d.is_system_drive,
+                "System drive {} must be excluded",
+                d.letter
+            );
+        }
     }
 
     #[test]

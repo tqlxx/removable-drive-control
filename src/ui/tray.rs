@@ -1,10 +1,13 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 use eframe::egui::{Context, ViewportCommand};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+use crate::single_instance;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
@@ -14,13 +17,40 @@ pub enum TrayAction {
     Quit,
 }
 
+fn dispatch_tray_action(
+    action: TrayAction,
+    queue: &Arc<Mutex<VecDeque<TrayAction>>>,
+    egui_ctx: &Context,
+    force_quit: &Arc<AtomicBool>,
+) {
+    if let Ok(mut guard) = queue.lock() {
+        guard.push_back(action);
+    }
+
+    if action == TrayAction::Quit {
+        force_quit.store(true, Ordering::SeqCst);
+        egui_ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        egui_ctx.send_viewport_cmd(ViewportCommand::Close);
+        // Wake hidden HWND without stealing focus so Windows delivers WM_PAINT and eframe exits immediately.
+        single_instance::wake_window_for_close();
+        egui_ctx.request_repaint();
+    } else {
+        // Unhide HWND so Windows resumes WM_PAINT delivery, then send Visible(true) so winit's
+        // internal WindowFlags::VISIBLE stays synchronized with actual OS window visibility.
+        single_instance::activate_existing_window();
+        egui_ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        egui_ctx.send_viewport_cmd(ViewportCommand::Focus);
+        egui_ctx.request_repaint();
+    }
+}
+
 pub struct TrayController {
     _tray: TrayIcon,
     queue: Arc<Mutex<VecDeque<TrayAction>>>,
 }
 
 impl TrayController {
-    pub fn new(egui_ctx: Context) -> Result<Self, String> {
+    pub fn new(egui_ctx: Context, force_quit: Arc<AtomicBool>) -> Result<Self, String> {
         let icon = build_drive_icon()?;
 
         let show_item = MenuItem::new("打开主界面", true, None);
@@ -53,6 +83,7 @@ impl TrayController {
         // Listener for tray menu clicks
         let q_menu = Arc::clone(&queue);
         let ctx_menu = egui_ctx.clone();
+        let fq_menu = Arc::clone(&force_quit);
         thread::spawn(move || {
             let rx = MenuEvent::receiver();
             while let Ok(event) = rx.recv() {
@@ -69,21 +100,15 @@ impl TrayController {
                 };
 
                 if let Some(act) = action {
-                    if let Ok(mut guard) = q_menu.lock() {
-                        guard.push_back(act);
-                    }
-                    if act == TrayAction::Show {
-                        ctx_menu.send_viewport_cmd(ViewportCommand::Visible(true));
-                        ctx_menu.send_viewport_cmd(ViewportCommand::Focus);
-                    }
-                    ctx_menu.request_repaint();
+                    dispatch_tray_action(act, &q_menu, &ctx_menu, &fq_menu);
                 }
             }
         });
 
         // Listener for tray icon left/double click
         let q_icon = Arc::clone(&queue);
-        let ctx_icon = egui_ctx;
+        let ctx_icon = egui_ctx.clone();
+        let fq_icon = Arc::clone(&force_quit);
         thread::spawn(move || {
             let rx = TrayIconEvent::receiver();
             while let Ok(event) = rx.recv() {
@@ -99,14 +124,17 @@ impl TrayController {
                     }
                 );
                 if should_show {
-                    if let Ok(mut guard) = q_icon.lock() {
-                        guard.push_back(TrayAction::Show);
-                    }
-                    ctx_icon.send_viewport_cmd(ViewportCommand::Visible(true));
-                    ctx_icon.send_viewport_cmd(ViewportCommand::Focus);
-                    ctx_icon.request_repaint();
+                    dispatch_tray_action(TrayAction::Show, &q_icon, &ctx_icon, &fq_icon);
                 }
             }
+        });
+
+        // Listener for second-instance wake signals (routes through exact same winit-sync path)
+        let q_wake = Arc::clone(&queue);
+        let ctx_wake = egui_ctx;
+        let fq_wake = force_quit;
+        single_instance::spawn_wake_listener(move || {
+            dispatch_tray_action(TrayAction::Show, &q_wake, &ctx_wake, &fq_wake);
         });
 
         Ok(Self { _tray: tray, queue })

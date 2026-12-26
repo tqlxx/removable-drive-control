@@ -16,29 +16,12 @@ minimize_to_tray = true
 font_dirs = ["fonts"]
 scan_fonts_recursive = true
 
-[[path_entries]]
-path = 'sdk\go\bin'
-mode = "prepend"
-enabled = false
-note = "Go 编译器"
-
-[[path_entries]]
-path = 'sdk\rust\cargo\bin'
-mode = "prepend"
-enabled = false
-note = "Rust Cargo bin"
-
-[[path_entries]]
-path = 'sdk\node'
-mode = "prepend"
-enabled = false
-note = "Node.js"
-
-[[path_entries]]
-path = 'tools\bin'
-mode = "prepend"
-enabled = false
-note = "便携工具目录"
+# 默认不包含 PATH 条目，按需取消注释并修改为你的相对路径：
+# [[path_entries]]
+# path = 'tools\bin'
+# mode = "prepend"
+# enabled = true
+# note = "便携工具目录"
 
 [[env_vars]]
 key = "GOROOT"

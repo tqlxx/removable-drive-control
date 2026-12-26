@@ -2,6 +2,7 @@ pub mod tray;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 
@@ -68,10 +69,20 @@ enum BgEvent {
     EjectDone(EjectOutcome),
 }
 
+#[derive(Debug, Clone)]
+pub struct LaunchContext {
+    pub config_path: PathBuf,
+    pub origin_drive: String,
+    pub origin_dir: PathBuf,
+    pub relocated: bool,
+}
+
 pub struct RdcApp {
     config_path: PathBuf,
     config: AppConfig,
+    origin_drive: String,
     base_dir: PathBuf,
+    relocated: bool,
     drives: Vec<DriveInfo>,
     selected_drive_idx: usize,
     is_elevated: bool,
@@ -84,7 +95,7 @@ pub struct RdcApp {
     status_banner: Option<(String, bool)>, // (message, is_error)
     confirm_eject_dialog: bool,
     new_font_dir: String,
-    force_quit: bool,
+    force_quit: Arc<AtomicBool>,
     bg_tx: mpsc::Sender<BgEvent>,
     bg_rx: mpsc::Receiver<BgEvent>,
     tray: Option<TrayController>,
@@ -130,6 +141,8 @@ pub fn setup_chinese_fonts(ctx: &egui::Context) {
 }
 
 fn apply_theme(ctx: &egui::Context) {
+    // Force dark theme so Windows Light Mode does not override visuals back to light/black text.
+    ctx.set_theme(egui::ThemePreference::Dark);
     let mut visuals = egui::Visuals::dark();
     visuals.window_corner_radius = CornerRadius::same(8);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
@@ -138,14 +151,16 @@ fn apply_theme(ctx: &egui::Context) {
     visuals.panel_fill = Color32::from_rgb(20, 23, 29);
     visuals.faint_bg_color = Color32::from_rgb(28, 32, 41);
     visuals.selection.bg_fill = Color32::from_rgb(38, 118, 210);
+    ctx.set_visuals_of(egui::Theme::Dark, visuals.clone());
     ctx.set_visuals(visuals);
 }
 
 impl RdcApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, config_path: PathBuf) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, launch: LaunchContext) -> Self {
         setup_chinese_fonts(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx);
 
+        let config_path = launch.config_path;
         let (cfg, created) = match config::load_or_create_default(&config_path) {
             Ok(res) => res,
             Err(err) => (AppConfig::default(), {
@@ -154,14 +169,11 @@ impl RdcApp {
             }),
         };
 
-        let (exe_drive, base_dir) = drive::detect_exe_drive().unwrap_or_else(|| {
-            (
-                "C:".to_string(),
-                std::env::current_dir().unwrap_or_default(),
-            )
-        });
+        let exe_drive = launch.origin_drive;
+        let base_dir = launch.origin_dir;
+        let relocated = launch.relocated;
 
-        let drives = drive::list_drives();
+        let drives = drive::list_external_drives();
         let selected_drive_idx = Self::pick_default_drive_idx(&drives, &exe_drive);
         let serial = drives
             .get(selected_drive_idx)
@@ -171,12 +183,15 @@ impl RdcApp {
         let is_elevated = drive::is_current_process_elevated();
 
         let (bg_tx, bg_rx) = mpsc::channel();
-        let tray = TrayController::new(cc.egui_ctx.clone()).ok();
+        let force_quit = Arc::new(AtomicBool::new(false));
+        let tray = TrayController::new(cc.egui_ctx.clone(), Arc::clone(&force_quit)).ok();
 
         let mut app = Self {
             config_path,
             config: cfg,
+            origin_drive: exe_drive,
             base_dir,
+            relocated,
             drives,
             selected_drive_idx,
             is_elevated,
@@ -189,11 +204,15 @@ impl RdcApp {
             status_banner: None,
             confirm_eject_dialog: false,
             new_font_dir: String::new(),
-            force_quit: false,
+            force_quit,
             bg_tx,
             bg_rx,
             tray,
         };
+
+        if app.relocated {
+            app.log("已从移动存储自动迁移至临时目录运行（不占用移动盘句柄）。");
+        }
 
         if created {
             app.log(format!(
@@ -204,7 +223,9 @@ impl RdcApp {
             app.log(format!("已加载配置文件: {}", app.config_path.display()));
         }
         if let Some(d) = app.current_drive() {
-            app.log(format!("当前目标驱动器: {}", d.display_summary()));
+            app.log(format!("当前目标移动存储: {}", d.display_summary()));
+        } else {
+            app.log("未检测到移动存储设备（已隐藏本地磁盘），请插入 U 盘或移动硬盘后点击「刷新驱动器」。");
         }
         if app.tray.is_some() {
             app.log("系统托盘已就绪。");
@@ -212,26 +233,19 @@ impl RdcApp {
             app.log("警告：系统托盘初始化失败，仍可正常使用主窗口。");
         }
 
-        app.trigger_font_scan(cc.egui_ctx.clone());
+        if app.current_drive().is_some() {
+            app.trigger_font_scan(cc.egui_ctx.clone());
 
-        if app.config.general.auto_apply_on_start {
-            app.log("检测到已启用「启动时自动应用环境」，正在自动配置...");
-            app.trigger_quick_apply(cc.egui_ctx.clone());
+            if app.config.general.auto_apply_on_start {
+                app.log("检测到已启用「启动时自动应用环境」，正在自动配置...");
+                app.trigger_quick_apply(cc.egui_ctx.clone());
+            }
         }
 
         app
     }
 
     fn pick_default_drive_idx(drives: &[DriveInfo], exe_drive: &str) -> usize {
-        if let Some(idx) = drives
-            .iter()
-            .position(|d| d.letter.eq_ignore_ascii_case(exe_drive) && d.is_external())
-        {
-            return idx;
-        }
-        if let Some(idx) = drives.iter().position(|d| d.is_external()) {
-            return idx;
-        }
         if let Some(idx) = drives
             .iter()
             .position(|d| d.letter.eq_ignore_ascii_case(exe_drive))
@@ -267,7 +281,7 @@ impl RdcApp {
 
     fn refresh_drives(&mut self, egui_ctx: &egui::Context) {
         let prev_letter = self.current_drive().map(|d| d.letter.clone());
-        self.drives = drive::list_drives();
+        self.drives = drive::list_external_drives();
         if let Some(prev) = prev_letter {
             if let Some(idx) = self
                 .drives
@@ -278,13 +292,37 @@ impl RdcApp {
             } else {
                 self.selected_drive_idx = 0;
             }
+        } else {
+            self.selected_drive_idx = 0;
         }
         self.reload_session_state();
-        self.log(format!(
-            "已刷新驱动器列表，共发现 {} 个盘符。",
-            self.drives.len()
-        ));
-        self.trigger_font_scan(egui_ctx.clone());
+        self.scan_result = None;
+        if self.drives.is_empty() {
+            self.discovered_fonts.clear();
+            self.log("已刷新驱动器列表，未检测到移动存储设备（本地磁盘已隐藏）。");
+        } else {
+            self.log(format!(
+                "已刷新移动存储列表，共发现 {} 个设备。",
+                self.drives.len()
+            ));
+            self.trigger_font_scan(egui_ctx.clone());
+        }
+    }
+
+    fn build_relaunch_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if self.relocated {
+            args.push("--relocated".to_string());
+        }
+        args.push("--origin-drive".to_string());
+        args.push(self.origin_drive.clone());
+        args.push("--origin-dir".to_string());
+        args.push(self.base_dir.to_string_lossy().to_string());
+        args.push("--config".to_string());
+        args.push(self.config_path.to_string_lossy().to_string());
+        args.push("--wait-pid".to_string());
+        args.push(std::process::id().to_string());
+        args
     }
 
     fn reload_session_state(&mut self) {
@@ -307,6 +345,10 @@ impl RdcApp {
 
     fn trigger_apply_env(&mut self, egui_ctx: egui::Context) {
         if self.busy_label.is_some() {
+            return;
+        }
+        if self.current_drive().is_none() {
+            self.status_banner = Some(("未检测到移动存储设备".to_string(), true));
             return;
         }
         let cfg = self.config.clone();
@@ -378,6 +420,10 @@ impl RdcApp {
 
     fn trigger_quick_apply(&mut self, egui_ctx: egui::Context) {
         if self.busy_label.is_some() {
+            return;
+        }
+        if self.current_drive().is_none() {
+            self.status_banner = Some(("未检测到移动存储设备".to_string(), true));
             return;
         }
         let cfg = self.config.clone();
@@ -512,7 +558,7 @@ impl RdcApp {
             self.log("检测到本程序运行在目标移动盘上，正在启动临时目录弹出助手并退出主程序...");
             match eject::spawn_detached_eject_helper(&opts) {
                 Ok(()) => {
-                    self.force_quit = true;
+                    self.force_quit.store(true, Ordering::SeqCst);
                     egui_ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
                 Err(e) => {
@@ -759,11 +805,15 @@ impl RdcApp {
                     }
                     self.status_banner = Some((out.message.clone(), !out.success));
                     self.reload_session_state();
-                    self.drives = drive::list_drives();
+                    self.drives = drive::list_external_drives();
                     if self.selected_drive_idx >= self.drives.len() {
                         self.selected_drive_idx = 0;
                     }
-                    self.trigger_font_scan(egui_ctx.clone());
+                    if self.current_drive().is_some() {
+                        self.trigger_font_scan(egui_ctx.clone());
+                    } else {
+                        self.discovered_fonts.clear();
+                    }
                 }
             }
         }
@@ -781,13 +831,17 @@ impl RdcApp {
                     egui_ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
                 TrayAction::QuickApply => {
+                    egui_ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    egui_ctx.send_viewport_cmd(ViewportCommand::Focus);
                     self.trigger_quick_apply(egui_ctx.clone());
                 }
                 TrayAction::QuickEject => {
+                    egui_ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    egui_ctx.send_viewport_cmd(ViewportCommand::Focus);
                     self.trigger_safe_eject(egui_ctx);
                 }
                 TrayAction::Quit => {
-                    self.force_quit = true;
+                    self.force_quit.store(true, Ordering::SeqCst);
                     egui_ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
             }
@@ -802,15 +856,23 @@ impl RdcApp {
             let selected_text = self
                 .current_drive()
                 .map(|d| d.display_summary())
-                .unwrap_or_else(|| "未检测到驱动器".to_string());
+                .unwrap_or_else(|| "未检测到移动存储设备".to_string());
 
             let prev_idx = self.selected_drive_idx;
             egui::ComboBox::from_id_salt("drive_selector")
                 .width(340.0)
                 .selected_text(selected_text)
                 .show_ui(ui, |ui| {
-                    for (idx, d) in self.drives.iter().enumerate() {
-                        ui.selectable_value(&mut self.selected_drive_idx, idx, d.display_summary());
+                    if self.drives.is_empty() {
+                        ui.label("暂无移动存储（本地磁盘已隐藏）");
+                    } else {
+                        for (idx, d) in self.drives.iter().enumerate() {
+                            ui.selectable_value(
+                                &mut self.selected_drive_idx,
+                                idx,
+                                d.display_summary(),
+                            );
+                        }
                     }
                 });
             if prev_idx != self.selected_drive_idx {
@@ -828,15 +890,16 @@ impl RdcApp {
                     pill(ui, "管理员权限", Color32::from_rgb(46, 160, 96));
                 } else {
                     if ui.button("管理员重启").clicked() {
-                        if let Err(e) = drive::relaunch_as_admin(&[]) {
+                        let args = self.build_relaunch_args();
+                        if let Err(e) = drive::relaunch_as_admin(&args) {
                             self.status_banner = Some((e.clone(), true));
                             self.log(e);
                         } else {
-                            self.force_quit = true;
+                            self.force_quit.store(true, Ordering::SeqCst);
                             ctx.send_viewport_cmd(ViewportCommand::Close);
                         }
                     }
-                    pill(ui, "普通权限", Color32::from_rgb(100, 110, 130));
+                    pill(ui, "普通权限", Color32::from_rgb(175, 190, 210));
                 }
             });
         });
@@ -844,10 +907,12 @@ impl RdcApp {
 
     fn render_hero_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let is_busy = self.busy_label.is_some();
+        let has_drive = self.current_drive().is_some();
         let is_sys = self
             .current_drive()
             .map(|d| d.is_system_drive)
-            .unwrap_or(true);
+            .unwrap_or(false);
+        let can_eject = has_drive && !is_sys;
 
         egui::Frame::group(ui.style())
             .fill(Color32::from_rgb(28, 34, 44))
@@ -856,36 +921,63 @@ impl RdcApp {
             .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let apply_btn =
-                        egui::Button::new(RichText::new("🚀 一键开启工作环境").size(14.5).strong())
-                            .fill(Color32::from_rgb(33, 114, 214))
-                            .min_size(Vec2::new(185.0, 38.0));
-                    if ui.add_enabled(!is_busy, apply_btn).clicked() {
+                    let apply_btn = egui::Button::new(
+                        RichText::new("▶ 一键开启工作环境")
+                            .size(14.5)
+                            .strong()
+                            .color(if !is_busy && has_drive {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgb(185, 192, 204)
+                            }),
+                    )
+                    .fill(if !is_busy && has_drive {
+                        Color32::from_rgb(33, 114, 214)
+                    } else {
+                        Color32::from_rgb(60, 72, 92)
+                    })
+                    .min_size(Vec2::new(185.0, 38.0));
+                    if ui
+                        .add_enabled(!is_busy && has_drive, apply_btn)
+                        .on_disabled_hover_text(if !has_drive {
+                            "未检测到移动存储设备"
+                        } else {
+                            "正在执行其他任务，请稍候"
+                        })
+                        .clicked()
+                    {
                         self.trigger_quick_apply(ctx.clone());
                     }
 
-                    let restore_btn =
-                        egui::Button::new(RichText::new("🧹 还原环境与字体").size(14.0))
-                            .min_size(Vec2::new(165.0, 38.0));
+                    let restore_btn = egui::Button::new(
+                        RichText::new("↺ 还原环境与字体")
+                            .size(14.0)
+                            .color(Color32::from_rgb(235, 240, 248)),
+                    )
+                    .fill(Color32::from_rgb(52, 60, 76))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(80, 92, 114)))
+                    .min_size(Vec2::new(165.0, 38.0));
                     if ui.add_enabled(!is_busy, restore_btn).clicked() {
                         self.trigger_quick_restore(ctx.clone());
                     }
 
                     let eject_btn = egui::Button::new(
-                        RichText::new("⏏ 一键解除占用并安全弹出")
+                        RichText::new("▲ 一键解除占用并安全弹出")
                             .size(14.5)
                             .strong()
                             .color(Color32::WHITE),
                     )
-                    .fill(if is_sys {
+                    .fill(if !can_eject {
                         Color32::from_rgb(90, 90, 96)
                     } else {
                         Color32::from_rgb(200, 68, 68)
                     })
                     .min_size(Vec2::new(225.0, 38.0));
                     let resp = ui
-                        .add_enabled(!is_busy && !is_sys, eject_btn)
-                        .on_disabled_hover_text(if is_sys {
+                        .add_enabled(!is_busy && can_eject, eject_btn)
+                        .on_disabled_hover_text(if !has_drive {
+                            "未检测到移动存储设备"
+                        } else if is_sys {
                             "当前选中的是系统盘，已禁用安全弹出保护"
                         } else {
                             "正在执行其他任务，请稍候"
@@ -898,13 +990,14 @@ impl RdcApp {
                     ui.vertical(|ui| {
                         ui.checkbox(
                             &mut self.config.general.cleanup_on_eject,
-                            "弹出前自动清理环境变量与字体（无痕离开）",
+                            RichText::new("弹出前自动清理环境变量与字体（无痕离开）")
+                                .color(Color32::from_rgb(230, 236, 245)),
                         );
                         ui.horizontal(|ui| {
                             let env_tag = if self.session_state.has_env_changes() {
                                 ("环境: 已注入", Color32::from_rgb(46, 160, 96))
                             } else {
-                                ("环境: 未注入", Color32::from_rgb(100, 110, 130))
+                                ("环境: 未注入", Color32::from_rgb(175, 190, 210))
                             };
                             pill(ui, env_tag.0, env_tag.1);
 
@@ -916,7 +1009,7 @@ impl RdcApp {
                                     Color32::from_rgb(46, 160, 96),
                                 );
                             } else {
-                                pill(ui, "字体: 未临时安装", Color32::from_rgb(100, 110, 130));
+                                pill(ui, "字体: 未临时安装", Color32::from_rgb(175, 190, 210));
                             }
                         });
                     });
@@ -926,6 +1019,7 @@ impl RdcApp {
 
     fn render_env_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pctx = self.current_ctx();
+        let has_drive = self.current_drive().is_some();
 
         ui.horizontal(|ui| {
             ui.label(
@@ -938,7 +1032,10 @@ impl RdcApp {
                 if ui.button("还原已注入").clicked() {
                     self.trigger_restore_env(ctx.clone());
                 }
-                if ui.button("仅应用环境变量").clicked() {
+                if ui
+                    .add_enabled(has_drive, egui::Button::new("仅应用环境变量"))
+                    .clicked()
+                {
                     self.trigger_apply_env(ctx.clone());
                 }
                 if ui.button("保存配置").clicked() {
@@ -957,7 +1054,7 @@ impl RdcApp {
                     if ui.button("+ 新增 PATH").clicked() {
                         self.config.path_entries.push(PathEntry::default());
                     }
-                    if ui.button("📂 选择目录添加").clicked() {
+                    if ui.button("选择目录添加").clicked() {
                         if let Some(folder) = rfd::FileDialog::new()
                             .set_directory(&pctx.drive_root)
                             .pick_folder()
@@ -973,6 +1070,13 @@ impl RdcApp {
                     }
                 });
                 ui.add_space(4.0);
+
+                if self.config.path_entries.is_empty() {
+                    ui.colored_label(
+                        Color32::from_rgb(150, 165, 185),
+                        "暂无 PATH 条目，可点击「+ 新增 PATH」或「选择目录添加」。",
+                    );
+                }
 
                 let mut remove_path_idx: Option<usize> = None;
                 for (i, entry) in self.config.path_entries.iter_mut().enumerate() {
@@ -1108,7 +1212,7 @@ impl RdcApp {
                     self.trigger_font_scan(ctx.clone());
                 }
             }
-            if ui.button("📂 选择字体目录").clicked() {
+            if ui.button("选择字体目录").clicked() {
                 if let Some(folder) = rfd::FileDialog::new()
                     .set_directory(&pctx.drive_root)
                     .pick_folder()
@@ -1212,32 +1316,34 @@ impl RdcApp {
 
     fn render_handles_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let busy = self.busy_label.is_some();
+        let has_drive = self.current_drive().is_some();
         let is_sys = self
             .current_drive()
             .map(|d| d.is_system_drive)
-            .unwrap_or(true);
+            .unwrap_or(false);
+        let can_act = has_drive && !is_sys;
 
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(!busy, egui::Button::new("🔍 扫描占用"))
+                .add_enabled(!busy && has_drive, egui::Button::new("扫描占用"))
                 .clicked()
             {
                 self.trigger_handle_scan(ctx.clone());
             }
             if ui
-                .add_enabled(!busy, egui::Button::new("关闭资源管理器窗口"))
+                .add_enabled(!busy && has_drive, egui::Button::new("关闭资源管理器窗口"))
                 .clicked()
             {
                 self.trigger_close_explorer(ctx.clone());
             }
             if ui
-                .add_enabled(!busy && !is_sys, egui::Button::new("结束全部占用"))
+                .add_enabled(!busy && can_act, egui::Button::new("结束全部占用"))
                 .clicked()
             {
                 self.trigger_release_all(ctx.clone());
             }
             if ui
-                .add_enabled(!busy && !is_sys, egui::Button::new("执行安全弹出"))
+                .add_enabled(!busy && can_act, egui::Button::new("执行安全弹出"))
                 .clicked()
             {
                 self.confirm_eject_dialog = true;
@@ -1245,6 +1351,11 @@ impl RdcApp {
         });
 
         ui.add_space(6.0);
+
+        if !has_drive {
+            ui.label("未检测到移动存储设备（本地磁盘已隐藏），请插入 U 盘或移动硬盘后刷新。");
+            return;
+        }
 
         let Some(res) = self.scan_result.clone() else {
             ui.label("点击「扫描占用」检测正在运行、加载 DLL、工作目录位于该盘、或打开该盘文件的所有进程。");
@@ -1263,11 +1374,12 @@ impl RdcApp {
                             res.access_denied_pids.len()
                         ));
                         if ui.button("以管理员身份重启").clicked() {
-                            if let Err(e) = drive::relaunch_as_admin(&[]) {
+                            let args = self.build_relaunch_args();
+                            if let Err(e) = drive::relaunch_as_admin(&args) {
                                 self.status_banner = Some((e.clone(), true));
                                 self.log(e);
                             } else {
-                                self.force_quit = true;
+                                self.force_quit.store(true, Ordering::SeqCst);
                                 ctx.send_viewport_cmd(ViewportCommand::Close);
                             }
                         }
@@ -1439,13 +1551,16 @@ impl eframe::App for RdcApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Intercept window close -> minimize to tray
         let close_requested = ctx.input(|i| i.viewport().close_requested());
+        let is_force_quit = self.force_quit.load(Ordering::SeqCst);
         if close_requested
             && self.config.general.minimize_to_tray
-            && !self.force_quit
+            && !is_force_quit
             && self.tray.is_some()
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            // Belt-and-suspenders guard in case winit's cached visibility flag drifted.
+            crate::single_instance::hide_main_window();
         }
 
         self.process_tray_actions(ctx);

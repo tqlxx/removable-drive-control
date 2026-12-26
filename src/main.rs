@@ -6,20 +6,68 @@ mod eject;
 mod env_mgr;
 mod font_mgr;
 mod handle_mgr;
+mod single_instance;
 mod state;
 mod ui;
 
-use std::path::PathBuf;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use eframe::egui::ViewportBuilder;
 
 use crate::eject::EjectOptions;
+use crate::ui::LaunchContext;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
     args.iter()
         .position(|a| a == flag)
         .and_then(|i| args.get(i + 1))
         .cloned()
+}
+
+fn spawn_temp_self_delete(exe_path: &Path) {
+    let self_str = exe_path.to_string_lossy().to_string();
+    let cmd_line = format!("ping 127.0.0.1 -n 3 > nul & del /f /q \"{self_str}\"");
+    let _ = Command::new("cmd.exe")
+        .current_dir(std::env::temp_dir())
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["/C", &cmd_line])
+        .spawn();
+}
+
+fn relocate_to_temp_and_spawn(
+    exe_drive: &str,
+    exe_dir: &Path,
+    config_path: &Path,
+) -> Result<(), String> {
+    let current_exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
+    let pid = std::process::id();
+    let temp_runtime_dir = std::env::temp_dir().join("removable-drive-control");
+    std::fs::create_dir_all(&temp_runtime_dir).map_err(|e| format!("创建临时运行目录失败: {e}"))?;
+
+    let target_exe = temp_runtime_dir.join(format!("rdc_runtime_{pid}.exe"));
+    std::fs::copy(&current_exe, &target_exe).map_err(|e| format!("复制程序到临时目录失败: {e}"))?;
+
+    Command::new(&target_exe)
+        .current_dir(&temp_runtime_dir)
+        .args([
+            "--relocated",
+            "--origin-drive",
+            exe_drive,
+            "--origin-dir",
+            &exe_dir.to_string_lossy(),
+            "--config",
+            &config_path.to_string_lossy(),
+            "--wait-pid",
+            &pid.to_string(),
+        ])
+        .spawn()
+        .map_err(|e| format!("启动临时目录实例失败: {e}"))?;
+
+    Ok(())
 }
 
 fn run_check_mode(config_path: PathBuf) {
@@ -37,8 +85,8 @@ fn run_check_mode(config_path: PathBuf) {
     }
     println!("配置文件: {}", config_path.display());
 
-    let drives = drive::list_drives();
-    println!("检测到 {} 个逻辑驱动器:", drives.len());
+    let drives = drive::list_external_drives();
+    println!("检测到 {} 个移动存储设备:", drives.len());
     for d in &drives {
         println!(
             "  - {} | serial={:08X} | fs={} | usb={} | external={}",
@@ -106,8 +154,9 @@ fn main() {
         }
     }
 
-    let config_path = arg_value(&args, "--config")
-        .map(PathBuf::from)
+    let explicit_config = arg_value(&args, "--config").map(PathBuf::from);
+    let config_path = explicit_config
+        .clone()
         .unwrap_or_else(config::default_config_path);
 
     // 3. Headless diagnostic mode
@@ -117,9 +166,58 @@ fn main() {
     }
 
     // 4. Desktop GUI + system tray
+    let relocated = args.iter().any(|a| a == "--relocated");
+    let wait_pid = arg_value(&args, "--wait-pid").and_then(|s| s.parse::<u32>().ok());
+
+    // Fast single-instance check before any temp copy (skip only when waiting on a handoff PID)
+    if wait_pid.is_none() && single_instance::is_another_instance_running() {
+        single_instance::signal_existing_instance();
+        return;
+    }
+
+    let (detected_drive, detected_dir) = drive::detect_exe_drive().unwrap_or_else(|| {
+        (
+            "C:".to_string(),
+            std::env::current_dir().unwrap_or_default(),
+        )
+    });
+
+    // If launched directly from removable/USB storage, immediately relocate to %TEMP% and exit
+    // so this executable never holds an open handle on the removable drive.
+    if !relocated {
+        if let Some(info) = drive::get_drive_info(&detected_drive) {
+            if info.is_external() && !info.is_system_drive {
+                let effective_cfg =
+                    explicit_config.unwrap_or_else(|| detected_dir.join("rdc.toml"));
+                if relocate_to_temp_and_spawn(&detected_drive, &detected_dir, &effective_cfg)
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+        }
+    }
+
+    let Some(_instance_guard) = single_instance::SingleInstanceGuard::acquire(wait_pid) else {
+        single_instance::signal_existing_instance();
+        return;
+    };
+
+    let origin_drive = arg_value(&args, "--origin-drive").unwrap_or(detected_drive);
+    let origin_dir = arg_value(&args, "--origin-dir")
+        .map(PathBuf::from)
+        .unwrap_or(detected_dir);
+
+    let launch_ctx = LaunchContext {
+        config_path,
+        origin_drive,
+        origin_dir,
+        relocated,
+    };
+
     let native_options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_title("移动存储控制器")
+            .with_title(single_instance::MAIN_WINDOW_TITLE)
             .with_inner_size([980.0, 680.0])
             .with_min_inner_size([820.0, 560.0]),
         ..Default::default()
@@ -128,9 +226,15 @@ fn main() {
     let res = eframe::run_native(
         "removable-drive-control",
         native_options,
-        Box::new(move |cc| Ok(Box::new(ui::RdcApp::new(cc, config_path)))),
+        Box::new(move |cc| Ok(Box::new(ui::RdcApp::new(cc, launch_ctx)))),
     );
     if let Err(e) = res {
         eprintln!("GUI 启动失败: {e}");
+    }
+
+    if relocated {
+        if let Ok(self_exe) = std::env::current_exe() {
+            spawn_temp_self_delete(&self_exe);
+        }
     }
 }

@@ -96,32 +96,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             general: GeneralConfig::default(),
-            path_entries: vec![
-                PathEntry {
-                    path: r"sdk\go\bin".to_string(),
-                    mode: PathInsertMode::Prepend,
-                    enabled: false,
-                    note: "示例：Go 编译器（按需启用）".to_string(),
-                },
-                PathEntry {
-                    path: r"sdk\rust\cargo\bin".to_string(),
-                    mode: PathInsertMode::Prepend,
-                    enabled: false,
-                    note: "示例：Rust Cargo bin".to_string(),
-                },
-                PathEntry {
-                    path: r"sdk\node".to_string(),
-                    mode: PathInsertMode::Prepend,
-                    enabled: false,
-                    note: "示例：Node.js".to_string(),
-                },
-                PathEntry {
-                    path: r"tools\bin".to_string(),
-                    mode: PathInsertMode::Prepend,
-                    enabled: false,
-                    note: "示例：常用便携工具".to_string(),
-                },
-            ],
+            path_entries: Vec::new(),
             env_vars: vec![
                 EnvVarEntry {
                     key: "GOROOT".to_string(),
@@ -371,6 +346,15 @@ mod tests {
             "https://proxy.golang.org,direct"
         );
         assert_eq!(resolve_value("drive=${DRIVE}", false, &ctx), "drive=E:");
+    }
+
+    #[test]
+    fn test_default_config_has_no_path_entries() {
+        let cfg = AppConfig::default();
+        assert!(
+            cfg.path_entries.is_empty(),
+            "Default config should not ship with pre-filled PATH entries"
+        );
     }
 
     #[test]
